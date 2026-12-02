@@ -1,4 +1,12 @@
-import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { createHmac } from 'node:crypto';
+import {
+  SIGN_IN_SCOPES,
+  authorizeUrl,
+  finishSignIn,
+  pkce,
+  randomToken,
+  sameState,
+} from '@profullstack/coinpay-onboard/oauth';
 import { db, env } from '@bufferoverride/db';
 import { canonicalOrigin } from './origin.ts';
 import { actorById, createActorForIdentity, type Actor } from './actors.ts';
@@ -6,9 +14,7 @@ import { profileStore } from './profile.ts';
 import { safeEqual } from './tokens.ts';
 import { saveOpenProfileContact } from '@profullstack/profile';
 
-/** Who CoinPay sees calling: every fleet app shares one host and one IP. */
-const COINPAY_UA = `bufferoverride.com${process.env.npm_package_version ? `/${process.env.npm_package_version}` : ''} (+https://bufferoverride.com)`;
-
+/** CoinPay is both the authorization server and the id_token issuer. */
 const ISSUER = 'https://coinpayportal.com';
 export const COINPAY_STATE_COOKIE = 'bo_cp_state';
 
@@ -23,12 +29,13 @@ export const COINPAY_STATE_COOKIE = 'bo_cp_state';
  */
 export const COINPAY_REDIRECT_PATH = '/api/v1/coinpay/callback';
 
-/**
- * Least privilege at the point of use. Identity is all that signing in needs;
- * wallet:read is only worth asking for once there is a payout to address, and
- * CoinPay grants no payment scopes at all — see docs/architecture/auth.md.
- */
-const LOGIN_SCOPES = ['openid', 'profile', 'email'];
+/** A sign-in that failed for a reason the user can retry, never a 500. */
+export class CoinpaySignInError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CoinpaySignInError';
+  }
+}
 
 function secret(): string {
   const s = env('AUTH_SECRET');
@@ -40,11 +47,11 @@ function sign(payload: string): string {
   return createHmac('sha256', secret()).update(payload).digest('base64url');
 }
 
-function b64url(input: Buffer | string): string {
-  return Buffer.from(input).toString('base64url');
-}
-
-/** state + PKCE verifier ride in one signed, short-lived cookie. */
+/**
+ * state, nonce and the PKCE verifier ride in one HMAC-signed, HttpOnly,
+ * SameSite=Lax cookie that lives ten minutes. Only the challenge and the nonce
+ * ever leave the server in the authorization URL.
+ */
 export function beginAuthorization(
   returnTo: string,
   origin = canonicalOrigin(),
@@ -56,25 +63,28 @@ export function beginAuthorization(
   const redirectUri = `${origin}${COINPAY_REDIRECT_PATH}`;
   if (!clientId) throw new Error('COINPAY_CLIENT_ID is not configured');
 
-  const state = randomBytes(16).toString('base64url');
-  const verifier = randomBytes(32).toString('base64url');
-  const challenge = b64url(createHash('sha256').update(verifier).digest());
+  const state = randomToken();
+  const nonce = randomToken();
+  const { verifier, challenge } = pkce();
 
-  const payload = b64url(JSON.stringify({ state, verifier, returnTo, redirectUri, ts: Date.now() }));
+  const payload = Buffer.from(
+    JSON.stringify({ state, nonce, verifier, returnTo, redirectUri, ts: Date.now() }),
+  ).toString('base64url');
   const cookieValue = `${payload}.${sign(payload)}`;
 
-  const url = new URL(`${ISSUER}/api/oauth/authorize`);
-  url.searchParams.set('response_type', 'code');
-  url.searchParams.set('client_id', clientId);
-  url.searchParams.set('redirect_uri', redirectUri);
-  url.searchParams.set('scope', LOGIN_SCOPES.join(' '));
-  url.searchParams.set('state', state);
-  url.searchParams.set('code_challenge', challenge);
-  url.searchParams.set('code_challenge_method', 'S256');
+  const url = authorizeUrl({
+    clientId,
+    redirectUri,
+    state,
+    nonce,
+    challenge,
+    scopes: SIGN_IN_SCOPES,
+    base: ISSUER,
+  });
 
   const secure = redirectUri.startsWith('https://') ? '; Secure' : '';
   return {
-    url: url.toString(),
+    url,
     cookie: `${COINPAY_STATE_COOKIE}=${cookieValue}; Path=/; HttpOnly; SameSite=Lax${secure}; Max-Age=600`,
   };
 }
@@ -85,6 +95,7 @@ export function clearedStateCookie(): string {
 
 type StatePayload = {
   state: string;
+  nonce: string;
   verifier: string;
   returnTo: string;
   redirectUri: string;
@@ -101,21 +112,18 @@ export function readState(cookieValue: string | undefined): StatePayload | null 
   try {
     const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString()) as StatePayload;
     if (Date.now() - parsed.ts > 600_000) return null;
+    // A cookie minted before nonces existed cannot finish an OIDC sign-in.
+    if (!parsed.state || !parsed.nonce || !parsed.verifier) return null;
     return parsed;
   } catch {
     return null;
   }
 }
 
-type TokenResponse = { access_token: string; refresh_token?: string; scope?: string };
-type UserInfo = {
-  sub: string;
-  email?: string;
-  email_verified?: boolean;
-  name?: string;
-  preferred_username?: string;
-  openprofile_url?: string;
-};
+/** Constant-time: the state CoinPay echoed back is the one this browser was given. */
+export function stateMatches(stored: StatePayload | null, received: string | undefined): stored is StatePayload {
+  return Boolean(stored) && sameState(stored?.state, received);
+}
 
 async function importOpenProfile(actorId: string, url?: string): Promise<void> {
   if (!url) return;
@@ -126,36 +134,6 @@ async function importOpenProfile(actorId: string, url?: string): Promise<void> {
   }
 }
 
-async function exchangeCode(
-  code: string,
-  verifier: string,
-  redirectUri: string,
-): Promise<TokenResponse> {
-  const body = new URLSearchParams({
-    grant_type: 'authorization_code',
-    code,
-    redirect_uri: redirectUri,
-    client_id: env('COINPAY_CLIENT_ID') ?? '',
-    client_secret: env('COINPAY_CLIENT_SECRET') ?? '',
-    code_verifier: verifier,
-  });
-  const res = await fetch(`${ISSUER}/api/oauth/token`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': COINPAY_UA },
-    body,
-  });
-  if (!res.ok) throw new Error(`coinpay token exchange failed: ${res.status} ${await res.text()}`);
-  return (await res.json()) as TokenResponse;
-}
-
-async function fetchUserInfo(accessToken: string): Promise<UserInfo> {
-  const res = await fetch(`${ISSUER}/api/oauth/userinfo`, {
-    headers: { authorization: `Bearer ${accessToken}`, 'user-agent': COINPAY_UA },
-  });
-  if (!res.ok) throw new Error(`coinpay userinfo failed: ${res.status}`);
-  return (await res.json()) as UserInfo;
-}
-
 /**
  * Complete the callback and resolve an actor.
  *
@@ -164,19 +142,47 @@ async function fetchUserInfo(accessToken: string): Promise<UserInfo> {
  * followed, and only failing that is a new account created. Two accounts are
  * never merged because their email addresses happen to match.
  */
-export async function completeAuthorization(
-  code: string,
-  verifier: string,
-  redirectUri: string,
-  currentActorId?: string,
-): Promise<{ actor: Actor; created: boolean }> {
-  const tokens = await exchangeCode(code, verifier, redirectUri);
-  const info = await fetchUserInfo(tokens.access_token);
-  if (!info.sub) throw new Error('coinpay userinfo returned no subject');
+export async function completeAuthorization(input: {
+  code: string;
+  verifier: string;
+  nonce: string;
+  redirectUri: string;
+  currentActorId?: string;
+}): Promise<{ actor: Actor; created: boolean }> {
+  const clientId = env('COINPAY_CLIENT_ID');
+  const clientSecret = env('COINPAY_CLIENT_SECRET');
+  if (!clientId || !clientSecret) throw new Error('COINPAY_CLIENT_ID/SECRET is not configured');
+  const { currentActorId } = input;
 
+  // Code exchange, id_token iss/aud/exp/nonce, and userinfo.sub === id_token.sub.
+  // Any failure there is a failed sign-in, not a server error.
+  let result: Awaited<ReturnType<typeof finishSignIn>>;
+  try {
+    result = await finishSignIn({
+      code: input.code,
+      verifier: input.verifier,
+      nonce: input.nonce,
+      clientId,
+      clientSecret,
+      redirectUri: input.redirectUri,
+      base: ISSUER,
+    });
+  } catch (error) {
+    throw new CoinpaySignInError(error instanceof Error ? error.message : 'coinpay sign-in failed');
+  }
+  const sub = result.sub;
+  const scope = result.tokens.scope || null;
+  const openprofileUrl =
+    typeof result.userinfo.openprofile_url === 'string' ? result.userinfo.openprofile_url : undefined;
+  const preferredUsername =
+    typeof result.userinfo.preferred_username === 'string' ? result.userinfo.preferred_username : undefined;
+  const info = { sub, email: result.email, name: result.name, preferred_username: preferredUsername };
+
+  // Bound by CoinPay subject ONLY. The email CoinPay reports is unverified and
+  // is never used to find, link, create or grant an account.
   const existing = await db().execute({
     sql: 'select actor_id from oauth_identities where provider = ? and subject = ?',
-    args: ['coinpay', info.sub],
+    args: ['coinpay', sub],
   });
   const linkedActorId = (existing.rows[0] as unknown as { actor_id: string } | undefined)?.actor_id;
 
@@ -188,11 +194,11 @@ export async function completeAuthorization(
       sql: `update oauth_identities
             set last_login_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), scopes = ?
             where provider = 'coinpay' and subject = ?`,
-      args: [tokens.scope ?? null, info.sub],
+      args: [scope, sub],
     });
     const actor = await actorById(linkedActorId);
     if (!actor) throw new Error('linked actor missing');
-    await importOpenProfile(actor.id, info.openprofile_url);
+    await importOpenProfile(actor.id, openprofileUrl);
     return { actor, created: false };
   }
 
@@ -218,23 +224,23 @@ export async function completeAuthorization(
                 (provider, subject, actor_id, email, display_name, scopes, last_login_at)
               values ('coinpay', ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
         args: [
-          info.sub,
+          sub,
           actor.id,
           info.email ?? null,
           info.name ?? null,
-          tokens.scope ?? null,
+          scope,
         ],
       },
       {
         sql: `insert into audit_events (actor_id, action, target_type, target_id)
               values (?, 'identity.link', 'oauth_identity', ?)`,
-        args: [actor.id, info.sub],
+        args: [actor.id, sub],
       },
     ],
     'write',
   );
 
-  await importOpenProfile(actor.id, info.openprofile_url);
+  await importOpenProfile(actor.id, openprofileUrl);
 
   return { actor, created: !currentActorId };
 }
