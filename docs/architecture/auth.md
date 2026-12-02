@@ -42,6 +42,15 @@ implementation (`SignInPanels`) and differ only in wording, so they cannot drift
   token, so a database read is not a usable credential.
 - **One CoinPay subject links to exactly one actor.** Two accounts are never
   merged because their email addresses match; that requires an explicit process.
+- **CoinPay sign-in is OIDC with PKCE (S256), state and nonce**, through
+  `@profullstack/coinpay-onboard/oauth`. state, nonce and the PKCE verifier sit
+  in a signed HttpOnly SameSite=Lax cookie for ten minutes; a state mismatch is
+  refused before anything is sent to CoinPay; the id_token's iss/aud/exp/nonce
+  are checked and userinfo `sub` must match it. Any of those failing is a
+  `/login?error=coinpay_failed` redirect, never a 500.
+- **CoinPay is bound by `sub` only.** CoinPay does not verify email addresses,
+  so its email is never used to find, link, create or grant an account and is
+  not copied onto the actor; it is kept on the identity row for display.
 - **Unlinking CoinPay does not delete history.** Only the identity row goes.
 - **Passkey authentication is usernameless** — the credential identifies the
   actor, so there is no "who are you" step before the prompt.

@@ -20,6 +20,7 @@ import {
   readCookie,
   readState,
   registrationOptions,
+  stateMatches,
   requestMagicLink,
   requestOrigin,
   sessionCookie,
@@ -152,18 +153,21 @@ const coinpayCallback = async (c: Context) => {
   c.header('set-cookie', clearedStateCookie());
 
   if (c.req.query('error')) return c.redirect('/login?error=coinpay_denied', 302);
-  if (!code || !state || !stored || stored.state !== state) {
+  // Checked before anything is sent to CoinPay: a forged or replayed callback
+  // never reaches the token endpoint.
+  if (!code || !stateMatches(stored, state)) {
     return c.redirect('/login?error=bad_state', 302);
   }
 
-  const existing = await currentActor(c);
   try {
-    const { actor, created } = await completeAuthorization(
+    const existing = await currentActor(c);
+    const { actor, created } = await completeAuthorization({
       code,
-      stored.verifier,
-      stored.redirectUri,
-      existing?.id,
-    );
+      verifier: stored.verifier,
+      nonce: stored.nonce,
+      redirectUri: stored.redirectUri,
+      currentActorId: existing?.id,
+    });
     if (!existing) {
       const session = await createSession(actor.id, c.req.header('user-agent'));
       c.header('set-cookie', sessionCookie(session, undefined, originOf(c)), { append: true });
