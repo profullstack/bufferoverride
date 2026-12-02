@@ -25,7 +25,22 @@ const ERRORS: Record<string, string> = {
  * same thing. Shipping only a "log in" page reads as "this site has no
  * accounts", which is why /signup exists at all.
  */
-export function SignInPanels({ mode, error }: { mode: 'login' | 'signup'; error?: string }) {
+/** Only same-site paths: an open redirect on a sign-in page is a phishing kit. */
+function safeReturn(value: string | undefined): string {
+  if (!value || !value.startsWith('/') || value.startsWith('//')) return '/';
+  return value;
+}
+
+export function SignInPanels({
+  mode,
+  error,
+  returnTo,
+}: {
+  mode: 'login' | 'signup';
+  error?: string;
+  returnTo?: string;
+}) {
+  const back = safeReturn(returnTo);
   const [email, setEmail] = useState('');
   const [sent, setSent] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -77,7 +92,7 @@ export function SignInPanels({ mode, error }: { mode: 'login' | 'signup'; error?
         body: JSON.stringify({ response }),
       });
       if (!verify.ok) throw new Error('rejected');
-      window.location.href = '/';
+      window.location.href = back;
     } catch {
       setFailure('That passkey was not accepted. Try the email link instead.');
       setBusy(false);
@@ -97,7 +112,10 @@ export function SignInPanels({ mode, error }: { mode: 'login' | 'signup'; error?
 
       {failure ? <div className={styles.err}>{failure}</div> : null}
 
-      <a className={styles.alt} href="/auth/coinpay/start">
+      <a
+        className={styles.alt}
+        href={back === '/' ? '/auth/coinpay/start' : `/auth/coinpay/start?returnTo=${encodeURIComponent(back)}`}
+      >
         Continue with CoinPay
       </a>
 
