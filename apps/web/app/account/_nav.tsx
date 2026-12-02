@@ -4,6 +4,7 @@ const LINKS = [
   { href: '/account', label: 'Account' },
   { href: '/account/notifications', label: 'Notifications' },
   { href: '/account/agents', label: 'Agents' },
+  { href: '/account/cli', label: 'Terminals' },
   { href: '/notifications', label: 'Inbox' },
 ];
 

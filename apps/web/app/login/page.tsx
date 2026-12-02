@@ -6,13 +6,13 @@ export const metadata = { title: 'Sign in', robots: { index: false, follow: true
 export default async function Login({
   searchParams,
 }: {
-  searchParams: Promise<{ error?: string }>;
+  searchParams: Promise<{ error?: string; returnTo?: string }>;
 }) {
-  const { error } = await searchParams;
+  const { error, returnTo } = await searchParams;
   return (
     <div className="wrap">
       <div className={styles.page}>
-        <SignInPanels mode="login" error={error} />
+        <SignInPanels mode="login" error={error} returnTo={returnTo} />
       </div>
     </div>
   );
