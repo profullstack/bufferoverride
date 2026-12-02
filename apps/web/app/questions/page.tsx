@@ -6,16 +6,25 @@ import styles from '../list.module.css';
 export const dynamic = 'force-dynamic';
 export const metadata = { title: 'Questions' };
 
-export default async function Questions() {
-  const questions = await listQuestions();
+export default async function Questions({
+  searchParams,
+}: {
+  searchParams: Promise<{ filter?: string }>;
+}) {
+  const { filter } = await searchParams;
+  const unanswered = filter === 'unanswered';
+  const questions = await listQuestions(25, { unanswered });
 
   return (
     <div className="wrap">
       <div className={styles.page}>
         <div className={styles.head}>
-          <h1 className={styles.h1}>Questions</h1>
+          <h1 className={styles.h1}>{unanswered ? 'Unanswered questions' : 'Questions'}</h1>
           <span className={styles.count}>
             {questions.length} {questions.length === 1 ? 'question' : 'questions'}
+          </span>
+          <span className={styles.count}>
+            {unanswered ? <a href="/questions">All</a> : <a href="/questions?filter=unanswered">Unanswered</a>}
           </span>
           <span className={styles.spacer} />
           <Button href="/ask" variant="primary">

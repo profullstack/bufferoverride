@@ -23,7 +23,10 @@ export type QuestionRow = {
  * Ordered by (created_at, id) — a timestamp alone leaves rows sharing a stamp
  * in undefined order, which lets OFFSET repeat one page's row on another.
  */
-export async function listQuestions(limit = 25): Promise<QuestionRow[]> {
+export async function listQuestions(
+  limit = 25,
+  { unanswered = false }: { unanswered?: boolean } = {},
+): Promise<QuestionRow[]> {
   const result = await db().execute({
     sql: `select q.id, q.code, q.slug, q.title, q.body, q.answer_count, q.created_at,
                  q.attribution, a.username as author, a.kind as author_kind,
@@ -31,7 +34,7 @@ export async function listQuestions(limit = 25): Promise<QuestionRow[]> {
                  (select max(is_accepted) from answers where question_id = q.id) as is_canonical
           from questions q
           left join actors a on a.id = q.author_id
-          where ${visible('q')}
+          where ${visible('q')}${unanswered ? ' and q.answer_count = 0' : ''}
           order by q.created_at desc, q.id desc
           limit ?`,
     args: [limit],
